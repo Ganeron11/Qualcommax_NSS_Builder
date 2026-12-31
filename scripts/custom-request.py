@@ -4,8 +4,8 @@
 Reads the issue from $GITHUB_EVENT_PATH and the release indexes from
 $SITE_URL, writes tag, group, profile, packages, remove and title to $GITHUB_OUTPUT
 and the requested uci-defaults script to $UCI_DEFAULTS_OUT. Every field is
-untrusted: anything that does not validate stops the build with a reason,
-which is printed for the issue comment.
+untrusted: for anything that does not validate, error in $GITHUB_OUTPUT holds
+the reason for the issue comment, and custom.yml builds nothing.
 """
 import json
 import os
@@ -16,6 +16,7 @@ import urllib.request
 PKG = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}$")
 FIELDS = {"Device": "device", "Release": "release", "Add packages": "add",
           "Remove packages": "remove", "First-boot script (uci-defaults)": "script"}
+FEEDS = os.environ.get("FEEDS_URL", "https://downloads.openwrt.org/snapshots")
 MAX_PKGS = 200
 MAX_SCRIPT = 16384
 
@@ -25,7 +26,7 @@ def fail(msg):
     print(msg)
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         f.write(f"error={msg}\n")
-    sys.exit(1)
+    sys.exit(0)
 
 
 def sections(body):
@@ -60,6 +61,37 @@ def pkgs(text, what):
         if not PKG.match(n):
             fail(f"'{n}' in {what} is not a package name")
     return names
+
+
+def splits(lib):
+    """libubox20261103 -> (libubox, 20261103), for every place the ABI version can start."""
+    for i in range(len(lib) - 1, 3, -1):
+        if re.fullmatch(r"-?\d[\w.]*", lib[i:]):
+            yield lib[:i], lib[i:]
+
+
+def current_libs(add, image, prof):
+    """Name libraries without their ABI version, as the package provides it too.
+
+    A list copied from a router names libubox20261103, which is gone once the
+    ABI changes. The feeds' index.json lists libraries without the version.
+    """
+    old = [p for p in add if p.startswith("lib") and p not in image and any(splits(p))]
+    if not old:
+        return add
+    dirs = [f"packages/{prof['arch_packages']}/{f}"
+            for f in ("base", "packages", "luci", "routing", "telephony", "video")]
+    listed = set()
+    for d in dirs + [f"targets/{prof['target']}/packages"]:
+        listed |= set(fetch(f"{FEEDS}/{d}/index.json")["packages"])
+    out = []
+    for p in add:
+        base = next((b for b, _ in splits(p) if b in listed), None) \
+            if p in old and p not in listed else None
+        if base and any(b == base for q in image for b, _ in splits(q)):
+            continue
+        out.append(base or p)
+    return list(dict.fromkeys(out))
 
 
 def main():
@@ -101,6 +133,7 @@ def main():
     # those the release's config left out (dropbear, the mbedtls variants),
     # which it never built. Leave out every default the image does not carry.
     prof = fetch(f"{site}/{tag}/{group}/profiles.json")
+    add = current_libs(add, entry["packages"], prof)
     defaults = prof["default_packages"] + prof["profiles"][profile].get("device_packages", [])
     dropped = [p for p in defaults if not p.startswith("-") and p not in entry["packages"]
                and p not in remove]
